@@ -1,0 +1,246 @@
+# ============================================================
+# ersatztv-legacy v26.17.0 for TOS 7 (#1137)
+# - Upstream: https://github.com/ErsatzTV/legacy (zlib licence,
+#   LICENSE at v26.17.0, Copyright (c) 2026 Jason Dove).
+#   The repo was renamed ErsatzTV/ErsatzTV -> ErsatzTV/legacy;
+#   legacy v26.x is still the shipping line (weekly releases;
+#   sibling ErsatzTV/next v0.2.x is developed in parallel).
+#   The ErsatzTV name and logo belong to their respective
+#   owners; this package is not affiliated with or endorsed by
+#   the project.
+# - Image: ersatztv/legacy:v26.17.0 on Docker Hub (fixed tag,
+#   not latest). Measured 2026-12-30 from the Hub + registry
+#   APIs: amd64 843,820,655 B
+#   sha256:d32f94fd640c22a39c167fece70a14fd1ed319bb8ba5fa187aa4929c18d91ba4;
+#   arm64 349,151,026 B
+#   sha256:4327529090687ec1bbd09c47efa9e02e3eb3e1b0c6cae07b6caf7a8ed263d8ca;
+#   index digest
+#   sha256:2c42965bc29eef55b900d3797ca73c68ed36749de602a73822c439ca94094c91.
+#   The upstream .github/workflows/docker.yml pushes the same
+#   build/digest to Docker Hub and ghcr.io; Umbrel pins the
+#   same index digest from ghcr.io. The Hub tag is used here
+#   because TOS requires Docker Hub.
+# - Image config (verified from the registry API, both arches):
+#   User null (root default), WorkingDir /app, Entrypoint
+#   ["./ErsatzTV"], Cmd null, no ExposedPorts / Volumes /
+#   Healthcheck. Env includes ETV_CONFIG_FOLDER=/config,
+#   ETV_TRANSCODE_FOLDER=/transcode and
+#   XDG_CACHE_HOME=/config/cache/xdg on both arches; amd64
+#   additionally has PYTHONPATH=/app/pythonlibs,
+#   CUDA_CACHE_PATH=/config/cache/cuda and NVIDIA_* variables
+#   (NVIDIA_DRIVER_CAPABILITIES, NVIDIA_VISIBLE_DEVICES=all).
+#   arm64 has neither PYTHONPATH nor CUDA_CACHE_PATH (its
+#   Dockerfile installs no python3/streamlink), so
+#   /app/pythonlibs is expected to be absent on arm64; the
+#   bootcheck Phase D confirms this per arch. The image is
+#   built on a linuxserver.io baseimage-ubuntu with s6-overlay
+#   files present, BUT the final ENTRYPOINT is ./ErsatzTV,
+#   not /init, and neither docker/Dockerfile nor
+#   docker/arm64/Dockerfile invokes s6. s6, PUID and PGID play
+#   no runtime role. The upstream
+#   docker/docker-compose.nvidia.yml uses privileged mode;
+#   that is NOT copied here (prohibited by TOS review and
+#   unnecessary for software transcoding).
+# - Single container, ONE published port: UI + IPTV/HDHomeRun
+#   endpoints + API on 8409 inside, 19752 on the NAS
+#   (coordinator allocation). x-app-meta web port is 19752,
+#   the review entry. Kestrel listens with ListenAnyIP on
+#   ETV_UI_PORT / ETV_STREAMING_PORT, both defaulting to 8409
+#   (ErsatzTV.Core/SystemEnvironment.cs, ErsatzTV/Program.cs).
+#   There is no TLS in the app: plain HTTP on a trusted LAN
+#   only.
+# - Non-root: user "1000:1000" (numeric uid; no passwd entry is
+#   needed) and HOME=/config, matching the upstream Umbrel
+#   compose (ghcr web service: user "1000:1000", HOME /config,
+#   /config + /transcode persisted, /media:ro). Port 8409 is
+#   unprivileged; the app writes only under /config, /transcode,
+#   /tmp and HOME (set to /config here). No root_exemption is
+#   needed. /app is only read/executed. The image has no USER
+#   directive, so uid 1000 is explicit in this package.
+# - State layout: the app creates its own directories under
+#   /config and /transcode at startup (Startup.cs): SQLite
+#   database /config/ersatztv.sqlite3, logs /config/logs/,
+#   cache/, data-protection/, search-index/, temp-pool/,
+#   templates/ and scripts/, api-secrets.json, and transcode
+#   scratch files under /transcode. First boot needs at least
+#   128,000,000 bytes free on both folders
+#   (EnvironmentValidator.cs). The single-instance lock is
+#   /config/ersatztv.lock. The API key is generated on first
+#   start into /config/api-secrets.json (43-char base64url).
+# - D18 fallback (review-lab root-owned appdata): TOS may create
+#   the appdata config/transcode folders root-owned, which uid
+#   1000 cannot write. On a normal install both are writable and
+#   the wrapper only probes and execs ./ErsatzTV unchanged. If
+#   /config is not writable, the wrapper exports
+#   ETV_CONFIG_FOLDER, HOME, XDG_CACHE_HOME and CUDA_CACHE_PATH
+#   to a live dir under /tmp/ersatztv-live, imports any readable
+#   existing database/secret files (read-only fallback only),
+#   and warns on stderr that the live dir does not survive
+#   container recreation. If /transcode is not writable it
+#   exports ETV_TRANSCODE_FOLDER to /tmp/ersatztv-live/transcode.
+#   The app honors ETV_CONFIG_FOLDER / ETV_TRANSCODE_FOLDER
+#   (SystemEnvironment.cs; FileSystemLayout.cs), and because
+#   HOME is also redirected on config fallback the
+#   legacy-location guard (an existing $HOME/.local/share/
+#   ersatztv overrides ETV_CONFIG_FOLDER in Docker builds)
+#   cannot fire. Both folders are probed independently, so a
+#   partial D18 mount still boots. In this block, $$ is a
+#   literal dollar (TOS interpolation).
+# - Healthcheck: GET /lineup_status.json on 127.0.0.1:8409
+#   (HDHomeRun compatibility path, unauthenticated, returns a
+#   constant JSON object; HdhrController.cs). It is not a
+#   --version/--help probe and does not depend on the database
+#   or on GitHub. / is avoided because first load of the Blazor
+#   home page requests release notes from api.github.com
+#   (Pages/Index.razor); /api endpoints need the generated key.
+#   The probe tries curl, then wget. curl/wget presence in the
+#   image is UNVERIFIED until bootcheck Phase D; if neither is
+#   present the probe is redesigned there. start_period 120s
+#   and stop_grace_period 30s are initial values to calibrate
+#   in the boot check.
+# - Volumes: config and transcode are writable appdata dirs;
+#   media is read-only at /media. Put media files/folders into
+#   /Volume1/DockerAppData/<appid>/media on the NAS, then in the
+#   ErsatzTV UI add a Local Media Source using an absolute
+#   container path such as /media/movies. Local library paths
+#   must be absolute (LocalLibraryHandlerBase.cs). No named
+#   volumes and no tmpfs are used: all state stays under
+#   /Volume1/DockerAppData/<appid>.
+# - No default password/account: ErsatzTV has no built-in user
+#   login by default; the web UI and Blazor hub are open on the
+#   LAN unless optional OIDC is configured (not enabled here).
+#   /api/* requires header X-Etv-Api-Key with the random key
+#   generated on first start into /config/api-secrets.json.
+#   IPTV/HDHomeRun endpoints (/iptv/*, /discover.json,
+#   /device.xml, /lineup.json, /lineup_status.json) are
+#   unauthenticated by design. /internal/* is loopback-only.
+#   JWT__ISSUERSIGNINGKEY must NOT be set: it disables all IPTV
+#   endpoints with 503 (UnsupportedJwtConfig.cs). No literal
+#   secret is in this file (F10).
+# - External hosts: opening the UI fetches release notes from
+#   api.github.com (read-only, cached in memory, no user data);
+#   optional Plex/Trakt/Jellyfin/Emby integrations contact
+#   plex.tv/api/v2, api.trakt.tv or the server addresses the
+#   user enters, only once configured; the user-triggered
+#   troubleshooting upload sends an age-encrypted archive to
+#   upload.ersatztv.org (max 25 MB, server deletes after 7
+#   days). No telemetry or analytics was found in the source.
+# - Hardware acceleration is optional and off by default:
+#   FFmpegProfile.New uses HardwareAccelerationKind.None with
+#   H264/AAC. No /dev/dri, GPU runtime or privileged mode is
+#   required to boot or to use the default software profile.
+#   v26.17.0 falls back to software encoding when the selected
+#   hardware encoder is unavailable in FFmpeg. Users who want
+#   VAAPI can add the device mapping later; the default package
+#   does not grant GPU or privileged access.
+# - Test-port override (harness only): ETV_UI_PORT and
+#   ETV_STREAMING_PORT both default to 8409. The boot check
+#   sets both to a test port (19094). The package itself never
+#   sets them.
+# - Ports note (allocation): host 19752 is the coordinator's
+#   allocation for #1137 (inventory file 20261230ay). The
+#   3-point port match (compose / .lang / research) is a
+#   verify gate.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: ersatztv/legacy:v26.17.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    stop_grace_period: 30s
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - HOME=/config
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/transcode:/transcode
+      - /Volume1/DockerAppData/__APP_ID__/media:/media:ro
+    ports:
+      - "19752:8409"
+    # Thin inline wrapper: probes /config and /transcode for
+    # writability (touch probe as uid 1000), falls back to live
+    # dirs under /tmp/ersatztv-live only when a mount is
+    # unwritable (D18), records the effective paths in
+    # /tmp/ersatztv-dirs for diagnostics, then cds to /app
+    # (chroot does not inherit WORKDIR) and execs ./ErsatzTV
+    # with the image's own environment (ETV_CONFIG_FOLDER,
+    # ETV_TRANSCODE_FOLDER, XDG_CACHE_HOME and CUDA_CACHE_PATH
+    # already point under /config unless overridden above).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # WRAPPER-BEGIN
+        set -eu
+        export HOME="$${HOME:-/config}"
+        export TZ="$${TZ:-UTC}"
+        LIVE_BASE="/tmp/ersatztv-live"
+        CONFIG_DIR="/config"
+        TRANSCODE_DIR="/transcode"
+        probe() {
+          if touch "$$1/.ersatztv-write-probe" 2>/dev/null; then
+            rm -f "$$1/.ersatztv-write-probe"
+            return 0
+          else
+            return 1
+          fi
+        }
+        if probe "/config"; then
+          :
+        else
+          echo "[ersatztv-wrapper] WARNING: /config is not writable (TOS appdata root-owned?); using live dir $${LIVE_BASE}/config -- data stored there will NOT survive a container recreation" >&2
+          mkdir -p "$$LIVE_BASE/config" "$$LIVE_BASE/home"
+          for f in ersatztv.sqlite3 ersatztv.sqlite3-wal ersatztv.sqlite3-shm api-secrets.json plex-secrets.json jellyfin-secrets.json emby-secrets.json; do
+            if [ -f "/config/$$f" ] && [ -r "/config/$$f" ]; then
+              cp "/config/$$f" "$$LIVE_BASE/config/$$f" 2>/dev/null && chmod 600 "$$LIVE_BASE/config/$$f" 2>/dev/null || echo "[ersatztv-wrapper] WARNING: could not import /config/$$f" >&2
+            fi
+          done
+          chmod -R u+w "$$LIVE_BASE/config" 2>/dev/null
+          export ETV_CONFIG_FOLDER="$$LIVE_BASE/config"
+          export HOME="$$LIVE_BASE/home"
+          export XDG_CACHE_HOME="$$LIVE_BASE/config/cache/xdg"
+          export CUDA_CACHE_PATH="$$LIVE_BASE/config/cache/cuda"
+          CONFIG_DIR="$$LIVE_BASE/config"
+        fi
+        if probe "/transcode"; then
+          :
+        else
+          echo "[ersatztv-wrapper] WARNING: /transcode is not writable (TOS appdata root-owned?); using live dir $${LIVE_BASE}/transcode" >&2
+          mkdir -p "$$LIVE_BASE/transcode"
+          export ETV_TRANSCODE_FOLDER="$$LIVE_BASE/transcode"
+          TRANSCODE_DIR="$$LIVE_BASE/transcode"
+        fi
+        {
+          echo "CONFIG_DIR=$$CONFIG_DIR"
+          echo "TRANSCODE_DIR=$$TRANSCODE_DIR"
+          echo "HOME=$$HOME"
+        } > /tmp/ersatztv-dirs
+        cd /app
+        exec ./ErsatzTV
+        # WRAPPER-END
+    # Healthcheck: the app probe (not / which fetches release
+    # notes from api.github.com on first load). /lineup_status.json
+    # answers 200 unauthenticated as soon as Kestrel listens and
+    # touches no DB. Not a --version probe. curl/wget presence is
+    # UNVERIFIED until bootcheck Phase D; if neither is present
+    # the probe is redesigned there.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy;
+          if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 8 http://127.0.0.1:8409/lineup_status.json >/dev/null 2>&1; then exit 0; fi;
+          if command -v wget >/dev/null 2>&1 && wget -q -T 8 -O /dev/null http://127.0.0.1:8409/lineup_status.json >/dev/null 2>&1; then exit 0; fi;
+          exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19752
+    protocol: http
